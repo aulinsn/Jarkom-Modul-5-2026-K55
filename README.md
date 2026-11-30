@@ -1110,3 +1110,276 @@ Spy tetap berhasil ke `8.8.8.8`:
 **G. Unit-01 bisa ping `8.8.8.8` setelah perbaikan**
 
 ![Unit-01 setelah perbaikan](/assets/10_unit01_SetelahPerbaikan.png)
+
+### Soal 11 — Casper Harus Jadi Hantu
+**Tujuan:** Menyembunyikan keberadaan `Magi-Casper` dari permintaan `ping` perangkat lain (termasuk tetangga satu switch), tetapi tetap mengizinkan `Magi-Casper` melakukan `ping` ke node mana pun serta mempertahankan layanan TCP port `5000`.
+
+#### Konfigurasi (`/root/casper_ghost.sh` pada `Magi-Casper`)
+```bash
+#!/bin/sh
+iptables -F INPUT
+iptables -P INPUT ACCEPT
+
+# Izinkan loopback dan paket balasan koneksi keluar
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# Izinkan balasan ping (echo-reply) untuk ping yang dimulai Casper
+iptables -A INPUT -p icmp --icmp-type echo-reply -j ACCEPT
+
+# Tolak seluruh permintaan ping masuk (echo-request)
+iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
+
+# Pastikan listener TCP 5000 tetap berjalan
+if ! ss -ltn | grep -q ":5000 "; then
+    nohup sh -c 'while true; do nc -l -p 5000; done' >/dev/null 2>&1 &
+fi
+```
+
+#### Analisis & Pembuktian
+* **Analisis:** Karena `Magi-Balthasar` berada pada switch yang sama (`Switch-Terminal`), pemblokiran wajib dilakukan pada chain `INPUT` di `Magi-Casper`. Pemisahan tipe ICMP (`echo-reply` diizinkan, `echo-request` di-`DROP`) memastikan ping dari luar terblokir, sementara ping dari Casper keluar tetap menerima balasan.
+* **Hasil Pengujian:**
+  * `ping -c 3 10.91.4.58` dari `Magi-Balthasar` dan `Lilith` $\rightarrow$ **Gagal (`100% packet loss`)**.
+  * `nc -zv -w 2 10.91.4.58 5000` dari `Magi-Balthasar` dan `Lilith` $\rightarrow$ **Berhasil (`Exit code: 0`)**.
+  * `ping -c 3 10.91.4.59` dan `ping -c 3 10.91.4.74` dari `Magi-Casper` $\rightarrow$ **Berhasil (`0% packet loss`)**.
+
+---
+
+### Soal 12 — Teknisi yang Kelewat Semangat
+**Tujuan:** Memperbaiki kerusakan jaringan pada `Magi-Casper` setelah eksekusi `break_fw.sh` tanpa membatalkan kebijakan *hardening* (`policy INPUT` tetap `DROP` dan `ping` masuk ke Casper tetap ditolak).
+
+#### Analisis Penyebab & Gejala (`break_fw.sh`)
+1. **`ping 8.8.8.8` dari Casper gagal:** `break_fw.sh` mengubah policy `INPUT` menjadi `DROP` dan menambahkan `-A INPUT -p icmp -j DROP` tanpa menyertakan aturan `ESTABLISHED,RELATED`. Akibatnya, paket balasan `echo-reply` dari `8.8.8.8` dibuang saat masuk kembali ke Casper.
+2. **`apt-get update` gagal:** Aturan `-A OUTPUT -p udp --dport 53 -j DROP` memblokir kueri DNS keluar sehingga domain repositori tidak dapat di-resolve, serta ketiadaan `ESTABLISHED,RELATED` pada `INPUT` memblokir paket balasan HTTP/HTTPS dari server repositori.
+3. **`Unit-00` gagal mengakses TCP `5000`:** Default policy `INPUT DROP` membuang paket masuk menuju port `5000` karena belum ada aturan pengecualian untuk port tersebut.
+
+#### Konfigurasi Perbaikan (pada `Magi-Casper`)
+```bash
+# 1. Hapus blokir DNS keluar
+iptables -D OUTPUT -p udp --dport 53 -j DROP
+
+# 2. Izinkan paket balasan di urutan ke-2 (di atas aturan DROP icmp)
+iptables -I INPUT 2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# 3. Izinkan koneksi masuk ke TCP port 5000
+iptables -A INPUT -p tcp --dport 5000 -j ACCEPT
+
+# 4. Pastikan default policy INPUT tetap DROP
+iptables -P INPUT DROP
+```
+
+#### Hasil Pengujian
+* `iptables -S` menampilkan `-P INPUT DROP` dan aturan `ESTABLISHED,RELATED` berada di atas `-p icmp -j DROP`.
+* `ping -c 3 8.8.8.8` dan `apt-get update` di `Magi-Casper` $\rightarrow$ **Berhasil**.
+* `nc -zv 10.91.4.58 5000` dari `Unit-00` $\rightarrow$ **Berhasil**.
+* `ping -c 3 10.91.4.58` dari `Unit-00` $\rightarrow$ **Tetap Ditolak (`100% packet loss`)**.
+
+---
+
+## Babak 3: Mengamankan MAGI dan Zona Sensitif
+
+### Soal 13 — Brankas Balthasar
+**Tujuan:** Membatasi akses TCP port `5000` dan `5001` di `Magi-Balthasar` hanya untuk `Magi-Casper` dan seluruh `Pilot`, menolak node lain secara seketika (tanpa menunggu *timeout*), serta menjaga lalu lintas lain tetap normal.
+
+#### Konfigurasi (`/root/balthasar_fw.sh` pada `Magi-Balthasar`)
+```bash
+#!/bin/sh
+iptables -F INPUT
+iptables -P INPUT ACCEPT
+
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# Izinkan Magi-Casper dan seluruh Pilot ke TCP 5000 & 5001
+for IP in 10.91.4.58 10.91.4.66 10.91.4.67 10.91.4.68 10.91.3.130; do
+    iptables -A INPUT -s "$IP" -p tcp --dport 5000 -j ACCEPT
+    iptables -A INPUT -s "$IP" -p tcp --dport 5001 -j ACCEPT
+done
+
+# Tolak seketika (TCP RST) semua koneksi lain ke port 5000 & 5001
+iptables -A INPUT -p tcp --dport 5000 -j REJECT --reject-with tcp-reset
+iptables -A INPUT -p tcp --dport 5001 -j REJECT --reject-with tcp-reset
+```
+
+#### Analisis & Pembuktian
+* **Analisis:** Target `REJECT --reject-with tcp-reset` mengirimkan sinyal `RST` secara instan kepada klien tidak sah sehingga koneksi tidak menggantung sampai *timeout*.
+* **Hasil Pengujian:**
+  * `nc -zv -w 2 10.91.4.59 5000` dan `5001` dari `Unit-01` $\rightarrow$ **Berhasil (`Exit code: 0`)**.
+  * `time nc -zv -w 5 10.91.4.59 5000` dan `5001` dari `Lilith` dan `Magi-Melchior` $\rightarrow$ **Langsung ditolak (`Exit code: 1`, durasi `~0.00s`)**.
+  * `ping -c 3 8.8.8.8` dari `Magi-Balthasar` $\rightarrow$ **Berhasil (`0% packet loss`)**.
+
+---
+
+### Soal 14 — Jam Kunjungan Sang Pinguin
+**Tujuan:** Mengatur jadwal akses `ping` (ICMP) dan web (`TCP 80`) menuju `Pen-Pen` berdasarkan kategori node menggunakan variabel jadwal pada script tanpa mengubah jam sistem.
+
+#### Konversi Jadwal (WIB ke UTC)
+Modul `-m time` pada `iptables` membaca jam sistem container dalam zona waktu **UTC (`UTC+0`)**, sehingga jadwal **WIB (`UTC+7`)** dikonversi dengan mengurangi 7 jam:
+* **Pilot (`08.00–16.00 WIB`, Senin–Jumat):** `01:00` – `09:00 UTC` (`Mon,Tue,Wed,Thu,Fri`).
+* **Staf Geofront (`17.00–23.00 WIB`, Setiap hari):** `10:00` – `16:00 UTC`.
+* **Terduga Dummy System:** Diblokir permanen (`DROP`).
+* **Lainnya:** Bebas tanpa batasan waktu.
+
+#### Konfigurasi (`/root/Pen-Pen.sh` pada `Pen-Pen`)
+```bash
+#!/bin/sh
+PILOT_START="01:00"
+PILOT_STOP="09:00"
+PILOT_DAYS="Mon,Tue,Wed,Thu,Fri"
+STAF_START="10:00"
+STAF_STOP="16:00"
+
+iptables -F INPUT
+iptables -P INPUT ACCEPT
+
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# 1. Pilot
+for IP in 10.91.4.66 10.91.4.67 10.91.4.68 10.91.3.130; do
+    iptables -A INPUT -s "$IP" -p icmp -m time --timestart "$PILOT_START" --timestop "$PILOT_STOP" --weekdays "$PILOT_DAYS" -j ACCEPT
+    iptables -A INPUT -s "$IP" -p tcp --dport 80 -m time --timestart "$PILOT_START" --timestop "$PILOT_STOP" --weekdays "$PILOT_DAYS" -j ACCEPT
+    iptables -A INPUT -s "$IP" -p icmp -j DROP
+    iptables -A INPUT -s "$IP" -p tcp --dport 80 -j DROP
+done
+
+# 2. Staf Geofront
+for IP in 10.91.4.74 10.91.4.75; do
+    iptables -A INPUT -s "$IP" -p icmp -m time --timestart "$STAF_START" --timestop "$STAF_STOP" -j ACCEPT
+    iptables -A INPUT -s "$IP" -p tcp --dport 80 -m time --timestart "$STAF_START" --timestop "$STAF_STOP" -j ACCEPT
+    iptables -A INPUT -s "$IP" -p icmp -j DROP
+    iptables -A INPUT -s "$IP" -p tcp --dport 80 -j DROP
+done
+
+# 3. Terduga Dummy System
+for IP in 10.91.4.50 10.91.4.51 10.91.4.102; do
+    iptables -A INPUT -s "$IP" -p icmp -j DROP
+    iptables -A INPUT -s "$IP" -p tcp --dport 80 -j DROP
+done
+```
+
+#### Hasil Pengujian
+* **Kondisi 1 (Variabel disesuaikan agar cocok dengan jam UTC saat pengujian):**
+  * Ping dari `Unit-01` (Pilot) $\rightarrow$ **Berhasil (`0% packet loss`)**.
+  * Ping dari `Lilith` (Staf Geofront) $\rightarrow$ **Berhasil (`0% packet loss`)**.
+  * Ping dari `Spy` (Dummy System) $\rightarrow$ **Gagal (`100% packet loss`)**.
+* **Kondisi 2 (Variabel diubah di luar jam UTC saat pengujian):**
+  * Ping dari `Unit-01`, `Lilith`, dan `Spy` $\rightarrow$ **Ketiganya Gagal (`100% packet loss`)**.
+
+---
+
+### Soal 15 — Banjir Ping di Pusat Komando
+**Tujuan:** Membatasi `Tokyo3-Core` agar hanya menjawab maksimal 5 ping per detik dan membuang kelebihannya, tanpa membatasi ping normal maupun ping yang dikirim oleh `Tokyo3-Core` sendiri.
+
+#### Konfigurasi (pada `Tokyo3-Core`)
+```bash
+iptables -F INPUT
+iptables -P INPUT ACCEPT
+
+iptables -A INPUT -i lo -j ACCEPT
+
+# Batasi echo-request masuk maksimal 5/detik SEBELUM rule ESTABLISHED
+iptables -A INPUT -p icmp --icmp-type echo-request -m limit --limit 5/second --limit-burst 5 -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
+
+# Izinkan paket balasan (termasuk echo-reply dari ping yang dikirim Tokyo3-Core sendiri)
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+```
+
+#### Analisis & Pembuktian
+* **Analisis Urutan Rule:** Aturan `-m limit` dan `DROP` untuk `echo-request` diletakkan **di atas** `ESTABLISHED,RELATED`. Dalam satu perintah `ping` beruntun, seluruh paket membawa ICMP ID yang sama; jika `ESTABLISHED` berada di atas, paket kedua dan seterusnya akan langsung diterima oleh `conntrack` dan melewati pembatasan laju.
+* **Hasil Pengujian:**
+  * `ping -i 0.1 -c 50 10.91.4.106` dari `Lilith` $\rightarrow$ **Sebagian paket hilang**, dan counter `pkts` pada baris `DROP icmp ... icmptype 8` di `iptables -L INPUT -v -n` meningkat.
+  * `ping -i 3 -c 5 10.91.4.106` dari `Lilith` $\rightarrow$ **Semua berhasil (`0% packet loss`)**.
+  * `ping -i 0.1 -c 15 8.8.8.8` dari `Tokyo3-Core` $\rightarrow$ **Semua berhasil (`0% packet loss`)**.
+
+---
+
+### Soal 16 — Pencuri yang Mencoba Setiap Pintu
+**Tujuan:** Mencatat setiap percobaan koneksi TCP dari `Dummy-Plug` (`10.91.4.51`) ke port `22`, `23`, dan `3306` di `Tokyo3-Core` dengan prefix `SCAN-NERV:` lalu menolaknya seketika, tanpa mengganggu port `80`, `8080`, maupun klien lain.
+
+#### Konfigurasi (pada `Tokyo3-Core`)
+```bash
+for PORT in 22 23 3306; do
+    iptables -A INPUT -s 10.91.4.51 -p tcp --dport "$PORT" -j LOG --log-prefix "SCAN-NERV: "
+    iptables -A INPUT -s 10.91.4.51 -p tcp --dport "$PORT" -j REJECT --reject-with tcp-reset
+done
+```
+*(Disisipkan di atas aturan `ESTABLISHED,RELATED` dan berdampingan dengan aturan rate-limit Soal 15).*
+
+#### Analisis & Pembuktian
+* **Analisis:** Aturan `LOG` bersifat *non-terminating* sehingga diletakkan tepat di atas `REJECT --reject-with tcp-reset` agar setiap paket tercatat counter-nya sebelum ditolak seketika.
+* **Hasil Pengujian:**
+  * `nc -zv -w 5 10.91.4.106` ke port `22`, `23`, dan `3306` dari `Dummy-Plug` $\rightarrow$ **Langsung ditolak (`Exit code: 1`, durasi `~0.00s`)**.
+  * `nc` ke port `80` dan `8080` dari `Dummy-Plug` $\rightarrow$ **Berhasil (`Exit code: 0` dan menerima respons layanan)**.
+  * `iptables -L INPUT -v -n` di `Tokyo3-Core` menunjukkan kolom `pkts` pada rule `LOG` dengan prefix `"SCAN-NERV: "` terisi sesuai jumlah percobaan.
+
+---
+
+### Soal 17 — Sihir Hitam di Jalur Paket
+**Tujuan:** Membelokkan seluruh koneksi TCP dari `Magi-Casper` (`10.91.4.58`) menuju `Zeruel` (`10.91.4.82`) secara transparan ke `Pen-Pen` (`10.91.3.194`) melalui router `Fuyutsuki`, tanpa mengalihkan `ping` (ICMP).
+
+#### Konfigurasi (pada `Fuyutsuki`)
+```bash
+iptables -t nat -F PREROUTING
+iptables -t nat -A PREROUTING -s 10.91.4.58 -d 10.91.4.82 -p tcp -j DNAT --to-destination 10.91.3.194
+```
+
+#### Analisis & Pembuktian
+* **Analisis:** Penulisan ulang IP tujuan (`DNAT`) pada chain `PREROUTING` tabel `nat` mengubah tujuan paket sebelum proses *routing* berlangsung, sehingga paket dibelokkan menuju jalur `Maya` $\rightarrow$ `Pen-Pen`. Modul `conntrack` secara otomatis membalikkan alamat sumber paket balasan kembali menjadi `10.91.4.82` sehingga `Magi-Casper` tidak menyadari pengalihan tersebut.
+* **Hasil Pengujian:**
+  * Pengiriman pesan lewat `nc 10.91.4.82 9000` dari `Magi-Casper` $\rightarrow$ **Pesan muncul di listener port `9000` milik `Pen-Pen`**, sedangkan listener `Zeruel` tetap kosong.
+  * Tabel `conntrack` di `Fuyutsuki` menampilkan entri `src=10.91.4.58 dst=10.91.4.82 dport=9000` yang dibalas oleh `src=10.91.3.194`.
+  * `ping -c 2 10.91.4.82` dari `Magi-Casper` $\rightarrow$ **Tetap berhasil (`0% packet loss`)** menuju `Zeruel`.
+
+---
+
+### Soal 18 — Gerbang Monolith dan Radar
+**Tujuan:** Menerapkan firewall *stateful* berbasis arah datang interface di router `Shigeru` untuk melindungi Zona Sensitif (`Switch-Monolith` dan `Switch-Radar`), dengan satu pengecualian bagi `ping` dari subnet `Switch-Terminal`.
+
+#### Konfigurasi (pada `Shigeru`)
+```bash
+iptables -F FORWARD
+iptables -P FORWARD ACCEPT
+
+# 1. Izinkan paket balasan untuk koneksi yang dimulai dari dalam zona
+iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# 2. Pengecualian: izinkan ping masuk dari subnet Terminal (10.91.4.56/29) melalui eth0
+iptables -A FORWARD -i eth0 -s 10.91.4.56/29 -p icmp --icmp-type echo-request -j ACCEPT
+
+# 3. Blokir semua koneksi baru lainnya yang masuk dari arah Gendou (eth0)
+iptables -A FORWARD -i eth0 -j DROP
+```
+
+#### Analisis & Pembuktian
+* **Analisis:** Pemblokiran menggunakan `-i eth0` (interface yang menghadap `Gendou`) mengamankan seluruh zona di bawah `Shigeru` tanpa perlu mendaftar subnet eksternal satu per satu, sehingga subnet baru yang ditambahkan di luar `Shigeru` otomatis ikut terblokir.
+* **Hasil Pengujian:**
+  * `ping -c 3 10.91.4.82` (`Magi-Casper` ke `Zeruel`) $\rightarrow$ **Berhasil (`0% packet loss`)**.
+  * `ping -c 3 10.91.4.82` (`Lilith` ke `Zeruel`) $\rightarrow$ **Gagal (`100% packet loss`)**.
+  * `ping -c 3 10.91.4.74` (`Zeruel` ke `Lilith`) $\rightarrow$ **Berhasil (`0% packet loss`)**.
+
+---
+
+### Soal 19 — Hukuman untuk Sang Pengkhianat
+**Tujuan:** Mengisolasi total `Armisael` (`10.91.4.83`) dari seluruh jaringan (gateway, internet `Seele`, subnet lain, maupun tetangga satu switch) tanpa mengonfigurasi firewall di dalam `Armisael` dan tanpa mengganggu `Zeruel` (`10.91.4.82`).
+
+#### Konfigurasi (pada `Shigeru` dan `Zeruel`)
+1. **Pada Router `Shigeru` (Memutus jalur Layer 3 ke gateway dan luar subnet):**
+   ```bash
+   iptables -I INPUT 1 -s 10.91.4.83 -j DROP
+   iptables -I OUTPUT 1 -d 10.91.4.83 -j DROP
+   iptables -I FORWARD 1 -s 10.91.4.83 -j DROP
+   iptables -I FORWARD 1 -d 10.91.4.83 -j DROP
+   ```
+2. **Pada Tetangga `Zeruel` (Memutus jalur Layer 2 dalam `Switch-Monolith`):**
+   ```bash
+   iptables -I INPUT 1 -s 10.91.4.83 -j DROP
+   iptables -I OUTPUT 1 -d 10.91.4.83 -j DROP
+   ```
+
+#### Analisis & Pembuktian
+* **Analisis:** Karena `Armisael` tidak boleh disentuh secara langsung, pemblokiran harus dipasang di dua titik batas: di router `Shigeru` untuk memblokir trafik antar-subnet/internet, dan di `Zeruel` karena lalu lintas antar-host dalam satu switch (`Switch-Monolith`) terjadi langsung di Layer 2 tanpa melewati router.
+* **Hasil Pengujian:**
+  * Dari `Armisael` (`ping` dan `nc` TCP `53`/`9000` ke `Seele`, `Zeruel`, dan `Lilith`) $\rightarrow$ **Semuanya Gagal (`100% packet loss` & `Exit code: 1`)**.
+  * Dari `Zeruel` (`ping` dan `nc` TCP `53`/`9000` ke `Seele` dan `Lilith`) $\rightarrow$ **Semuanya Berhasil (`0% packet loss` & `Exit code: 0`)**.
